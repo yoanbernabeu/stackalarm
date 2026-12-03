@@ -195,6 +195,7 @@ type Fetcher struct {
 	RetryDelay  time.Duration // pause before trying an NVD request again, doubled the second time
 	CacheDir    string        // empty disables the cache
 	CacheTTL    time.Duration // how long a cached response is reused
+	FailureTTL  time.Duration // how long a source found unreachable is reported down without being tried again; 0 always tries
 	Search      source.Search // how tags become CVE database search terms
 	Now         func() time.Time
 
@@ -1615,8 +1616,11 @@ func (f *Fetcher) search(ctx context.Context, terms []string, url func(string) s
 const maxBody = 32 << 20 // the KEV catalog is a few MB, the Metasploit one about 12
 
 func (f *Fetcher) isCached(url string) bool {
-	_, ok := f.cached(f.cachePath(url))
-	return ok
+	path := f.cachePath(url)
+	if _, ok := f.cached(path); ok {
+		return true
+	}
+	return f.down(path) != nil
 }
 
 // get downloads url, and returns the link to the next page a GitHub list
@@ -1641,6 +1645,9 @@ func (f *Fetcher) do(ctx context.Context, url, body, api string) (data []byte, n
 			next = string(link)
 		}
 		return data, next, nil
+	}
+	if err := f.down(cache); err != nil {
+		return nil, "", err
 	}
 	method, payload := http.MethodGet, io.Reader(nil)
 	if body != "" {
@@ -1677,7 +1684,11 @@ func (f *Fetcher) do(ctx context.Context, url, body, api string) (data []byte, n
 		if err != nil {
 			// The NVD also times out for a moment: tried again like a 503.
 			if api != "nvd" || attempt == nvdAttempts || ctx.Err() != nil {
-				return nil, "", fmt.Errorf("unreachable: %w", err)
+				err = fmt.Errorf("unreachable: %w", err)
+				if ctx.Err() == nil {
+					f.markDown(cache, err)
+				}
+				return nil, "", err
 			}
 			select {
 			case <-ctx.Done():
@@ -1810,15 +1821,46 @@ func (f *Fetcher) cachePath(url string) string {
 }
 
 func (f *Fetcher) cached(path string) ([]byte, bool) {
-	if path == "" {
-		return nil, false
+	data, _, ok := f.fresh(path, f.CacheTTL)
+	return data, ok
+}
+
+// fresh reads the cache file at path when it is younger than ttl, and tells
+// when it was written.
+func (f *Fetcher) fresh(path string, ttl time.Duration) (data []byte, at time.Time, ok bool) {
+	if path == "" || ttl <= 0 {
+		return nil, time.Time{}, false
 	}
 	info, err := os.Stat(path)
-	if err != nil || f.Now().Sub(info.ModTime()) > f.CacheTTL {
-		return nil, false
+	if err != nil || f.Now().Sub(info.ModTime()) > ttl {
+		return nil, time.Time{}, false
 	}
-	data, err := os.ReadFile(path)
-	return data, err == nil
+	data, err = os.ReadFile(path)
+	return data, info.ModTime(), err == nil
+}
+
+// markDown remembers, for FailureTTL, that the URL cached at path could not
+// be reached: the runs sharing the cache then report it down at once instead
+// of waiting for it in turn. An HTTP error is not remembered: it answers fast.
+func (f *Fetcher) markDown(path string, err error) {
+	if path == "" || f.FailureTTL <= 0 {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	f.writeCache(path+".down", []byte(err.Error()))
+}
+
+// down returns the failure markDown remembered for the URL cached at path,
+// with when it was seen and when the URL is tried again, or nil.
+func (f *Fetcher) down(path string) error {
+	if path == "" {
+		return nil
+	}
+	msg, at, ok := f.fresh(path+".down", f.FailureTTL)
+	if !ok {
+		return nil
+	}
+	return fmt.Errorf("%s (failed at %s, not tried again before %s)", msg, at.UTC().Format("15:04 UTC"), at.Add(f.FailureTTL).UTC().Format("15:04 UTC"))
 }
 
 // ParseSince reads a duration such as 24h, 7d or 2w.

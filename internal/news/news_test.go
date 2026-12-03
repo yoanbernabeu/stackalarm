@@ -820,3 +820,69 @@ func TestGitHubRequestsAreBounded(t *testing.T) {
 		t.Fatalf("%d GitHub requests at once", p)
 	}
 }
+
+// A source that cannot be reached costs its whole timeout: the next runs
+// sharing the cache report it down at once, for FailureTTL, instead of
+// waiting for it again (issue #16).
+func TestUnreachableSourceIsRememberedAcrossRuns(t *testing.T) {
+	var down, flaky atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/down":
+			down.Add(1)
+			panic(http.ErrAbortHandler) // the connection drops: no HTTP answer
+		case "/flaky":
+			flaky.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer srv.Close()
+
+	sources := []source.Source{
+		{ID: "php-internals", Type: source.TypeFeed, URL: srv.URL + "/down", Tags: []string{"php"}, Stage: source.StageHeadsUp},
+		{ID: "php-releases", Type: source.TypeFeed, URL: srv.URL + "/flaky", Tags: []string{"php"}, Stage: source.StageRelease},
+	}
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	run := func() Result { // each run is a new process: a new Fetcher on the same cache
+		f := &Fetcher{Client: srv.Client(), UserAgent: "test", CacheDir: dir, CacheTTL: time.Hour, FailureTTL: 10 * time.Minute, Now: func() time.Time { return now }}
+		return f.Fetch(context.Background(), sources, Query{Tags: []string{"php"}, Since: now.Add(-48 * time.Hour)})
+	}
+	failure := func(res Result, id string) string {
+		for _, f := range res.Failures {
+			if f.Source == id {
+				return f.Error
+			}
+		}
+		return ""
+	}
+
+	res := run()
+	first := failure(res, "php-internals")
+	if !strings.HasPrefix(first, "unreachable: ") {
+		t.Fatalf("first run: php-internals failure %q", first)
+	}
+	if down.Load() == 0 || flaky.Load() != 1 {
+		t.Fatalf("first run: %d requests to the down source, %d to the flaky one", down.Load(), flaky.Load())
+	}
+
+	now = now.Add(5 * time.Minute)
+	before := down.Load()
+	res = run()
+	if down.Load() != before {
+		t.Fatalf("second run tried the unreachable source again (%d more requests)", down.Load()-before)
+	}
+	got := failure(res, "php-internals")
+	if !strings.HasPrefix(got, first) || !strings.Contains(got, "10:00 UTC") || !strings.Contains(got, "10:10 UTC") {
+		t.Fatalf("second run: the source must still be reported down, with when it failed and when it is tried again; got %q", got)
+	}
+	if flaky.Load() != 2 || failure(res, "php-releases") != "HTTP 502" {
+		t.Fatalf("an HTTP error answers fast and is not remembered: %d requests, failure %q", flaky.Load(), failure(res, "php-releases"))
+	}
+
+	now = now.Add(6 * time.Minute) // past FailureTTL
+	run()
+	if down.Load() == before {
+		t.Fatal("after FailureTTL the source must be tried again")
+	}
+}

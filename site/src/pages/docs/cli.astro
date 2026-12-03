@@ -149,6 +149,7 @@ const stageText: Record<string, string> = {
     <li>A source that cannot be read is always listed: a silent watch tool is worse than a noisy one.</li>
     <li>A feed keeps only its latest entries: when its oldest one is newer than the start of the period, it is listed as <code>short</code>, since older news may be missing. A scheduled watch that runs every few hours is not affected.</li>
     <li>Responses are reused for an hour, from <code>stackalarm</code> in your user cache folder. <code>--no-cache</code> fetches everything again.</li>
+    <li>A source that cannot be reached (timeout, connection refused) is not tried again for 10 minutes: the runs sharing the cache report it down at once, with when it failed, instead of each waiting for its timeout. An HTTP error is tried again every time.</li>
     <li>Without <code>NVD_API_KEY</code>, the NVD allows five requests every 30 seconds: one every 6.5 seconds, a try again after a rate limit taking its turn too; with it, about one every 0.7 seconds.</li>
   </ul>
 

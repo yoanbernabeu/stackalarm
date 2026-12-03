@@ -55,6 +55,7 @@ func Default(version string) (*App, error) {
 			Client:     &http.Client{Timeout: 45 * time.Second}, // the NVD API is often slow
 			UserAgent:  "stackalarm/" + version + " (+https://github.com/yoanbernabeu/stackalarm)",
 			CacheTTL:   time.Hour,
+			FailureTTL: 10 * time.Minute,        // a source down costs its timeout to one run, not to each run sharing the cache
 			NVDDelay:   6500 * time.Millisecond, // 5 requests per 30 s without a key, with a margin: requests landing close together get HTTP 429
 			EUVDDelay:  time.Second,
 			RetryDelay: 3 * time.Second,
